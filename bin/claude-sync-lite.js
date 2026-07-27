@@ -43,6 +43,34 @@ const PROJECT_MAP_FILE = path.join(REPO_DIR, 'project-map.json');
 
 const ITEMS = ['CLAUDE.md', 'settings.json', 'rules', 'agents', 'skills'];
 
+// CLAUDE.md supports "@path" import lines that pull in other files
+// (e.g. "@RTK.md"). Those files live alongside CLAUDE.md and must be
+// synced too, or CLAUDE.md breaks on any machine that doesn't already
+// have them.
+const IMPORT_LINE_RE = /^@(\S+)$/;
+
+function claudeMdImports(claudeMdPath) {
+  if (!fs.existsSync(claudeMdPath)) return [];
+  const content = fs.readFileSync(claudeMdPath, 'utf8');
+  const imports = [];
+  for (const rawLine of content.split('\n')) {
+    const m = IMPORT_LINE_RE.exec(rawLine.trim());
+    if (m) imports.push(m[1]);
+  }
+  return imports;
+}
+
+// Union of the static ITEMS and whatever CLAUDE.md (local or repo side,
+// in case only one side has the up-to-date import list) currently
+// imports, so newly added @imports get picked up without a code change.
+function syncItemsList() {
+  const imports = [
+    ...claudeMdImports(path.join(CLAUDE_DIR, 'CLAUDE.md')),
+    ...claudeMdImports(path.join(REPO_DIR, 'CLAUDE.md')),
+  ].filter((p) => !path.isAbsolute(p) && !p.split(/[\\/]/).includes('..'));
+  return [...new Set([...ITEMS, ...imports])];
+}
+
 const color = (code, s) => `\x1b[${code}m${s}\x1b[0m`;
 const green = (s) => color(32, s);
 const yellow = (s) => color(33, s);
@@ -239,7 +267,7 @@ function cmdInit(remote) {
   ensureProjectMap();
 
   console.log('Syncing managed items:');
-  for (const item of ITEMS) {
+  for (const item of syncItemsList()) {
     twoWaySyncItem(path.join(CLAUDE_DIR, item), path.join(REPO_DIR, item));
     console.log(`  ${item}: synced`);
   }
@@ -263,6 +291,9 @@ function cmdInit(remote) {
 
 function cmdPush(message) {
   requireRepo();
+  for (const item of syncItemsList()) {
+    twoWaySyncItem(path.join(CLAUDE_DIR, item), path.join(REPO_DIR, item));
+  }
   syncAllMappedProjects();
   const msg = message || `sync from ${MACHINE_ID}: ${new Date().toISOString()}`;
   git(['add', '-A']);
@@ -317,7 +348,7 @@ function cmdPull() {
       }
     }
   }
-  for (const item of ITEMS) {
+  for (const item of syncItemsList()) {
     twoWaySyncItem(path.join(CLAUDE_DIR, item), path.join(REPO_DIR, item));
   }
   syncAllMappedProjects();
@@ -332,7 +363,7 @@ function cmdStatus() {
   console.log('\nGit status:');
   spawnSync('git', ['status', '--short', '--branch'], { cwd: REPO_DIR, stdio: 'inherit' });
   console.log('\nManaged items:');
-  for (const item of ITEMS) {
+  for (const item of syncItemsList()) {
     const local = path.join(CLAUDE_DIR, item);
     console.log(`  ${item}: ${fs.existsSync(local) ? green('present') : gray('not present')}`);
   }
@@ -409,6 +440,15 @@ function cmdWatch() {
   const watchDirs = [REPO_DIR, ...mappedLocalProjectDirs()];
   for (const d of watchDirs) fs.mkdirSync(d, { recursive: true });
 
+  // Watch the managed ~/.claude items directly (files and dirs alike) —
+  // otherwise edits to CLAUDE.md and its @imports never trigger a push,
+  // only the slower periodic pull would eventually pick them up.
+  const claudeItemPaths = syncItemsList().map((item) => path.join(CLAUDE_DIR, item));
+  for (const p of claudeItemPaths) {
+    const st = statOrNull(p);
+    fs.mkdirSync(st && st.isDirectory() ? p : path.dirname(p), { recursive: true });
+  }
+
   let pushTimer = null;
   const schedulePush = () => {
     if (pushTimer) clearTimeout(pushTimer);
@@ -417,7 +457,7 @@ function cmdWatch() {
     }, DEBOUNCE_MS);
   };
 
-  const watcher = chokidar.watch(watchDirs, {
+  const watcher = chokidar.watch([...watchDirs, ...claudeItemPaths], {
     ignored: (p) => /(^|[/\\])\.git([/\\]|$)/.test(p),
     ignoreInitial: true,
     persistent: true,
