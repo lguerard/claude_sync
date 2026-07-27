@@ -440,6 +440,15 @@ function cmdWatch() {
   const watchDirs = [REPO_DIR, ...mappedLocalProjectDirs()];
   for (const d of watchDirs) fs.mkdirSync(d, { recursive: true });
 
+  // Watch the managed ~/.claude items directly (files and dirs alike) —
+  // otherwise edits to CLAUDE.md and its @imports never trigger a push,
+  // only the slower periodic pull would eventually pick them up.
+  const claudeItemPaths = syncItemsList().map((item) => path.join(CLAUDE_DIR, item));
+  for (const p of claudeItemPaths) {
+    const st = statOrNull(p);
+    fs.mkdirSync(st && st.isDirectory() ? p : path.dirname(p), { recursive: true });
+  }
+
   let pushTimer = null;
   const schedulePush = () => {
     if (pushTimer) clearTimeout(pushTimer);
@@ -448,7 +457,7 @@ function cmdWatch() {
     }, DEBOUNCE_MS);
   };
 
-  const watcher = chokidar.watch(watchDirs, {
+  const watcher = chokidar.watch([...watchDirs, ...claudeItemPaths], {
     ignored: (p) => /(^|[/\\])\.git([/\\]|$)/.test(p),
     ignoreInitial: true,
     persistent: true,
