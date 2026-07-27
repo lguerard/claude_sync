@@ -354,6 +354,7 @@ function cmdPull() {
       // are), so just follow the remote instead of trying to merge.
       const reset = git(['reset', '--hard', `origin/${branch}`]);
       if (reset.status === 0) {
+        git(['branch', `--set-upstream-to=origin/${branch}`, branch]);
         console.log(yellow('Remote history was rewritten (pruned) elsewhere — reset local history to match.'));
       } else {
         console.error(red('Remote history was rewritten and could not be reset to automatically:'));
