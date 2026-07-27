@@ -459,6 +459,67 @@ function cmdStatus() {
   }
 }
 
+// Session .jsonl files record the real absolute cwd the session was
+// started in — more reliable than reverse-guessing a path from the
+// dashed slug (which is ambiguous for any path that itself contains
+// "-"). Scans the dir's .jsonl files and returns the first cwd found.
+function findRealCwd(slugDir) {
+  let files;
+  try {
+    files = fs.readdirSync(slugDir).filter((f) => f.endsWith('.jsonl'));
+  } catch {
+    return null;
+  }
+  for (const f of files) {
+    let content;
+    try {
+      content = fs.readFileSync(path.join(slugDir, f), 'utf8');
+    } catch {
+      continue;
+    }
+    const m = /"cwd":"([^"]+)"/.exec(content);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+function cmdProjectsMapAll() {
+  requireRepo();
+  const projDir = path.join(CLAUDE_DIR, 'projects');
+  if (!fs.existsSync(projDir)) {
+    console.log(gray('No local project session dirs found.'));
+    return;
+  }
+  const map = readProjectMap();
+  let mapped = 0;
+  let skipped = 0;
+  for (const entry of fs.readdirSync(projDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const slugDir = path.join(projDir, entry.name);
+    const realPath = findRealCwd(slugDir);
+    if (!realPath) {
+      console.log(yellow(`  skip ${entry.name}: no cwd found in session files`));
+      skipped += 1;
+      continue;
+    }
+    const name = path.basename(realPath);
+    const existing = map[name] && map[name][MACHINE_ID];
+    if (existing && existing !== realPath) {
+      console.log(yellow(`  skip '${name}': already mapped to ${existing} on ${MACHINE_ID}, won't overwrite with ${realPath}`));
+      skipped += 1;
+      continue;
+    }
+    map[name] = map[name] || {};
+    map[name][MACHINE_ID] = realPath;
+    fs.mkdirSync(path.join(REPO_DIR, 'projects', name), { recursive: true });
+    console.log(green(`  mapped '${name}' -> ${realPath}`));
+    mapped += 1;
+  }
+  writeProjectMap(map);
+  console.log(`\n${mapped} mapped, ${skipped} skipped.`);
+  cmdPush(`claude-sync-lite: map-all on ${MACHINE_ID}`);
+}
+
 function cmdProjectsMap(name, localPathArg) {
   requireRepo();
   const resolved = path.resolve(localPathArg || process.cwd());
@@ -601,6 +662,9 @@ projects
   .command('unmap')
   .argument('<name>')
   .action(cmdProjectsUnmap);
+projects
+  .command('map-all')
+  .action(cmdProjectsMapAll);
 projects.command('list').action(cmdProjectsList);
 projects
   .command('sync')

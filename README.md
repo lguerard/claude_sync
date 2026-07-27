@@ -42,6 +42,7 @@ claude-sync-lite watch
 claude-sync-lite prune
 
 claude-sync-lite projects map <name> [local-path]   # default: cwd
+claude-sync-lite projects map-all                   # auto-map every local project by folder name
 claude-sync-lite projects unmap <name>
 claude-sync-lite projects list
 claude-sync-lite projects sync [name]
@@ -60,6 +61,20 @@ claude-sync-lite projects map garmin-coach ~/work/garmin-coach
 # On machine B:
 claude-sync-lite projects map garmin-coach ~/Projects/garmin-coach
 ```
+
+If every project already has a distinct folder name, skip the manual
+mapping and just run this on each machine instead:
+
+```
+claude-sync-lite projects map-all
+```
+
+It scans every local `~/.claude/projects/<slug>/` dir, reads the real
+absolute path back out of the session `.jsonl` files (the `cwd` field —
+more reliable than reverse-guessing the path from the dashed slug), and
+maps each one by its folder's basename. If two different local paths
+share the same basename on one machine, that one is skipped with a
+warning rather than silently overwritten — map it manually instead.
 
 ## Real-time sync
 
