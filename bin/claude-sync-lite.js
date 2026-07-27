@@ -39,6 +39,8 @@ const REPO_DIR = process.env.CLAUDE_SYNC_DIR || path.join(os.homedir(), '.claude
 const MACHINE_ID = process.env.CLAUDE_SYNC_MACHINE_ID || os.hostname();
 const PULL_INTERVAL_MS = Number(process.env.CLAUDE_SYNC_PULL_INTERVAL || 15) * 1000;
 const DEBOUNCE_MS = Number(process.env.CLAUDE_SYNC_DEBOUNCE || 2) * 1000;
+const PRUNE_AFTER_DAYS = Number(process.env.CLAUDE_SYNC_PRUNE_DAYS || 7);
+const PRUNE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const PROJECT_MAP_FILE = path.join(REPO_DIR, 'project-map.json');
 
 const ITEMS = ['CLAUDE.md', 'settings.json', 'rules', 'agents', 'skills'];
@@ -89,6 +91,16 @@ function requireRepo() {
     console.error(red(`No sync repo found at ${REPO_DIR}. Run 'claude-sync-lite init <remote-url>' first.`));
     process.exit(1);
   }
+}
+
+function currentBranch() {
+  const res = git(['rev-parse', '--abbrev-ref', 'HEAD']);
+  return res.status === 0 ? res.stdout.trim() : 'main';
+}
+
+function isWorkingTreeClean() {
+  const res = git(['status', '--porcelain']);
+  return res.status === 0 && res.stdout.trim() === '';
 }
 
 // --- two-way copy sync (files or whole directory trees) ----------------
@@ -332,7 +344,26 @@ function cmdPush(message) {
 function cmdPull() {
   requireRepo();
   if (git(['remote', 'get-url', 'origin']).status === 0) {
-    const res = git(['pull', '--no-rebase', '--no-edit']);
+    const branch = currentBranch();
+    git(['fetch', 'origin']);
+    const noCommonAncestor = git(['merge-base', branch, `origin/${branch}`]).status !== 0;
+    if (noCommonAncestor) {
+      // Another machine squashed old history (see cmdPruneHistory) and
+      // force-pushed a rewritten root — our own commit history is just a
+      // trail of snapshots, not a source of truth (the files on disk
+      // are), so just follow the remote instead of trying to merge.
+      const reset = git(['reset', '--hard', `origin/${branch}`]);
+      if (reset.status === 0) {
+        console.log(yellow('Remote history was rewritten (pruned) elsewhere — reset local history to match.'));
+      } else {
+        console.error(red('Remote history was rewritten and could not be reset to automatically:'));
+        console.error(reset.stderr);
+        console.error(red(`Resolve manually in ${REPO_DIR}.`));
+        process.exitCode = 1;
+        return;
+      }
+    }
+    const res = noCommonAncestor ? { status: 0 } : git(['pull', '--no-rebase', '--no-edit']);
     if (res.status !== 0) {
       const conflicts = (git(['diff', '--name-only', '--diff-filter=U']).stdout || '').trim();
       if (conflicts === 'project-map.json' && resolveProjectMapConflict()) {
@@ -353,6 +384,59 @@ function cmdPull() {
   }
   syncAllMappedProjects();
   console.log(green('Pulled and synced.'));
+}
+
+// Squashes every commit older than PRUNE_AFTER_DAYS into a single root
+// commit carrying that commit's tree, so `git log` doesn't grow forever.
+// Commits newer than the cutoff are replayed as-is on top. This rewrites
+// history and force-pushes — other machines pick up the rewrite via the
+// unrelated-history reset in cmdPull.
+function cmdPruneHistory() {
+  requireRepo();
+  if (!isWorkingTreeClean()) {
+    console.log(gray('Skipping history prune — working tree not clean right now.'));
+    return;
+  }
+  const branch = currentBranch();
+  const cutoffIso = new Date(Date.now() - PRUNE_AFTER_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  const boundary = git(['rev-list', '-1', `--before=${cutoffIso}`, branch]);
+  const boundaryCommit = (boundary.stdout || '').trim();
+  if (boundary.status !== 0 || !boundaryCommit) return; // nothing old enough yet
+
+  const oldestRoot = git(['rev-list', '--max-parents=0', branch]);
+  if (oldestRoot.status === 0 && oldestRoot.stdout.trim() === boundaryCommit) {
+    return; // history already starts at (or after) the cutoff
+  }
+
+  const treeRes = git(['rev-parse', `${boundaryCommit}^{tree}`]);
+  if (treeRes.status !== 0) return;
+  const dateLabel = cutoffIso.slice(0, 10);
+  const rootRes = git(['commit-tree', treeRes.stdout.trim(), '-m', `claude-sync-lite: squashed history before ${dateLabel}`]);
+  if (rootRes.status !== 0) return;
+  const newRoot = rootRes.stdout.trim();
+
+  const head = git(['rev-parse', branch]).stdout.trim();
+  if (head === boundaryCommit) {
+    git(['update-ref', `refs/heads/${branch}`, newRoot]);
+  } else {
+    const rebase = git(['rebase', '--onto', newRoot, boundaryCommit, branch]);
+    if (rebase.status !== 0) {
+      git(['rebase', '--abort']);
+      console.error(red('History prune failed during rebase — left history untouched.'));
+      console.error(rebase.stderr);
+      return;
+    }
+  }
+
+  if (git(['remote', 'get-url', 'origin']).status === 0) {
+    const push = git(['push', '--force', 'origin', branch]);
+    if (push.status !== 0) {
+      console.error(red('History was squashed locally but the force-push failed:'));
+      console.error(push.stderr);
+      return;
+    }
+  }
+  console.log(green(`Squashed history before ${dateLabel}.`));
 }
 
 function cmdStatus() {
@@ -467,9 +551,20 @@ function cmdWatch() {
 
   const pullTimer = setInterval(() => cmdPull(), PULL_INTERVAL_MS);
 
+  // Once a day, squash commits older than PRUNE_AFTER_DAYS. Runs on the
+  // pull tick (retries next tick if the working tree isn't clean yet)
+  // rather than its own timer, so it never races a push.
+  let lastPruneCheck = 0;
+  const pruneTimer = setInterval(() => {
+    if (Date.now() - lastPruneCheck < PRUNE_CHECK_INTERVAL_MS) return;
+    lastPruneCheck = Date.now();
+    cmdPruneHistory();
+  }, PULL_INTERVAL_MS);
+
   const shutdown = () => {
     log('stopping');
     clearInterval(pullTimer);
+    clearInterval(pruneTimer);
     watcher.close().finally(() => process.exit(0));
   };
   process.on('SIGINT', shutdown);
@@ -494,6 +589,7 @@ program
 program.command('pull').action(cmdPull);
 program.command('status').action(cmdStatus);
 program.command('watch').action(cmdWatch);
+program.command('prune').action(cmdPruneHistory);
 
 const projects = program.command('projects');
 projects

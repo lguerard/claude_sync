@@ -17,6 +17,11 @@ and [Node.js](https://nodejs.org/) >= 18 on each machine).
 - `watch` mode reacts to local changes in near real time via
   [chokidar](https://github.com/paulmillr/chokidar) and pulls from the
   remote on a timer, since git has no push notifications.
+- `watch` also checks once a day whether the sync repo's history is
+  older than `CLAUDE_SYNC_PRUNE_DAYS` (default 7) and, if so, squashes
+  everything before the cutoff into one commit and force-pushes — so
+  `git log` doesn't grow forever. Run `prune` yourself to do this
+  on demand instead of waiting for `watch`.
 - Nothing runs automatically or in the background unless you explicitly
   run `watch`, or wire it into your OS's own service manager yourself.
 
@@ -34,6 +39,7 @@ claude-sync-lite push [-m "message"]
 claude-sync-lite pull
 claude-sync-lite status
 claude-sync-lite watch
+claude-sync-lite prune
 
 claude-sync-lite projects map <name> [local-path]   # default: cwd
 claude-sync-lite projects unmap <name>
@@ -84,6 +90,7 @@ choice, not an oversight.
 | `CLAUDE_SYNC_MACHINE_ID` | hostname | This machine's identifier in `project-map.json` |
 | `CLAUDE_SYNC_PULL_INTERVAL` | `15` | Seconds between background pulls in `watch` mode |
 | `CLAUDE_SYNC_DEBOUNCE` | `2` | Seconds of quiet time after a change before pushing |
+| `CLAUDE_SYNC_PRUNE_DAYS` | `7` | Commits older than this many days get squashed away by `prune` / `watch` |
 
 ## Known limitations
 
@@ -102,3 +109,11 @@ choice, not an oversight.
   deep-merge. Any other file conflict stops and asks you to resolve it
   by hand in the repo — this tool won't guess at merging your actual
   config files.
+- `prune` rewrites history and force-pushes. It's safe across machines
+  because the git history here is just a trail of snapshots, not the
+  source of truth (the files under `~/.claude` are) — when `pull` sees
+  a remote whose history no longer shares an ancestor with the local
+  copy, it hard-resets local history to match the remote instead of
+  trying to merge. Any local change not yet pushed at that moment isn't
+  lost: it's still sitting on disk and gets picked up again by the next
+  sync, just under a new commit.
