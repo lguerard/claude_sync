@@ -17,6 +17,10 @@ and [Node.js](https://nodejs.org/) >= 18 on each machine).
 - `watch` mode reacts to local changes in near real time via
   [chokidar](https://github.com/paulmillr/chokidar) and pulls from the
   remote on a timer, since git has no push notifications.
+- `watch` runs `projects map-all` on startup and again on every pull
+  tick, so projects are auto-mapped by folder basename with no manual
+  `projects map` step, and a project created after `watch` launched
+  gets picked up and watched without a restart.
 - `watch` also checks once a day whether the sync repo's history is
   older than `CLAUDE_SYNC_PRUNE_DAYS` (default 7) and, if so, squashes
   everything before the cutoff into one commit and force-pushes — so

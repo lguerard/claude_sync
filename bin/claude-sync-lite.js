@@ -484,41 +484,50 @@ function findRealCwd(slugDir) {
   return null;
 }
 
-function cmdProjectsMapAll() {
+// opts.quiet: used by watch mode's periodic re-scan — suppresses the
+// per-project chatter and, when nothing new was found, skips the push
+// entirely so it doesn't commit/log every tick. Returns the names newly
+// mapped on this machine (not previously mapped), so callers like watch
+// can start tracking their directories without a restart.
+function cmdProjectsMapAll(opts = {}) {
+  const quiet = !!opts.quiet;
   requireRepo();
   const projDir = path.join(CLAUDE_DIR, 'projects');
   if (!fs.existsSync(projDir)) {
-    console.log(gray('No local project session dirs found.'));
-    return;
+    if (!quiet) console.log(gray('No local project session dirs found.'));
+    return [];
   }
   const map = readProjectMap();
-  let mapped = 0;
+  const newNames = [];
   let skipped = 0;
   for (const entry of fs.readdirSync(projDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     const slugDir = path.join(projDir, entry.name);
     const realPath = findRealCwd(slugDir);
     if (!realPath) {
-      console.log(yellow(`  skip ${entry.name}: no cwd found in session files`));
+      if (!quiet) console.log(yellow(`  skip ${entry.name}: no cwd found in session files`));
       skipped += 1;
       continue;
     }
     const name = path.basename(realPath);
     const existing = map[name] && map[name][MACHINE_ID];
     if (existing && existing !== realPath) {
-      console.log(yellow(`  skip '${name}': already mapped to ${existing} on ${MACHINE_ID}, won't overwrite with ${realPath}`));
+      if (!quiet) console.log(yellow(`  skip '${name}': already mapped to ${existing} on ${MACHINE_ID}, won't overwrite with ${realPath}`));
       skipped += 1;
       continue;
     }
+    if (!existing) newNames.push(name);
     map[name] = map[name] || {};
     map[name][MACHINE_ID] = realPath;
     fs.mkdirSync(path.join(REPO_DIR, 'projects', name), { recursive: true });
-    console.log(green(`  mapped '${name}' -> ${realPath}`));
-    mapped += 1;
+    if (!quiet) console.log(green(`  mapped '${name}' -> ${realPath}`));
   }
   writeProjectMap(map);
-  console.log(`\n${mapped} mapped, ${skipped} skipped.`);
-  cmdPush(`claude-sync-lite: map-all on ${MACHINE_ID}`);
+  if (!quiet) console.log(`\n${newNames.length} newly mapped, ${skipped} skipped.`);
+  if (!quiet || newNames.length > 0) {
+    cmdPush(`claude-sync-lite: map-all on ${MACHINE_ID}`);
+  }
+  return newNames;
 }
 
 function cmdProjectsMap(name, localPathArg) {
@@ -581,7 +590,10 @@ function cmdWatch() {
   console.log(`  repo: ${REPO_DIR}`);
   console.log(`  pulling every ${PULL_INTERVAL_MS / 1000}s in the background`);
   console.log('  reacting to local changes via chokidar (cross-platform file watching)');
+  console.log('  auto-mapping local projects by folder name...');
   console.log('  Ctrl+C to stop.\n');
+
+  cmdProjectsMapAll();
 
   const watchDirs = [REPO_DIR, ...mappedLocalProjectDirs()];
   for (const d of watchDirs) fs.mkdirSync(d, { recursive: true });
@@ -611,7 +623,27 @@ function cmdWatch() {
   watcher.on('all', () => schedulePush());
   watcher.on('error', (err) => console.error(red(`watcher error: ${err}`)));
 
-  const pullTimer = setInterval(() => cmdPull(), PULL_INTERVAL_MS);
+  // Re-scan for newly created local projects on every pull tick, so a
+  // project started after `watch` launched gets mapped and watched
+  // without a restart. mappedLocalProjectDirs() reflects project-map.json
+  // as a whole (including names other machines mapped), so this also
+  // starts watching directories that came in via a pull from elsewhere.
+  const trackedProjectDirs = new Set(mappedLocalProjectDirs());
+  const rescanProjects = () => {
+    cmdProjectsMapAll({ quiet: true });
+    for (const dir of mappedLocalProjectDirs()) {
+      if (trackedProjectDirs.has(dir)) continue;
+      trackedProjectDirs.add(dir);
+      fs.mkdirSync(dir, { recursive: true });
+      watcher.add(dir);
+      log(`now watching new project dir: ${dir}`);
+    }
+  };
+
+  const pullTimer = setInterval(() => {
+    cmdPull();
+    rescanProjects();
+  }, PULL_INTERVAL_MS);
 
   // Once a day, squash commits older than PRUNE_AFTER_DAYS. Runs on the
   // pull tick (retries next tick if the working tree isn't clean yet)
