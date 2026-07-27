@@ -1,0 +1,474 @@
+#!/usr/bin/env node
+//
+// claude-sync-lite — small, honest, cross-platform (Linux/macOS/Windows)
+// sync for Claude Code's global config and per-project session history,
+// via a private git repo.
+//
+// Managed config items (two-way, newest-file-wins copy — not symlinks,
+// so it works on Windows without admin rights / Developer Mode):
+//   CLAUDE.md, settings.json, rules/, agents/, skills/
+//
+// Deliberately never touched: credentials/auth tokens.
+//
+// Project session history (~/.claude/projects/<slug>/) is keyed by the
+// project's absolute filesystem path, so it does NOT sync automatically
+// even for the "same" project on two machines. Use `projects map` to
+// tell this tool which local path is which logical project on each
+// machine; it translates between the two slugs.
+//
+// The slug format (path with separators replaced by "-") is
+// reverse-engineered from observed Claude Code behavior on Linux/macOS,
+// not documented by Anthropic. Run `projects list` on each machine to
+// sanity-check it before relying on it — this has NOT been verified on
+// Windows.
+//
+// Nothing here starts itself automatically. `watch` runs in the
+// foreground until you Ctrl+C it, or you can wire it into your OS's own
+// service manager (systemd/launchd/Task Scheduler) yourself — see
+// README.md.
+
+const { spawnSync } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { Command } = require('commander');
+const chokidar = require('chokidar');
+
+const CLAUDE_DIR = process.env.CLAUDE_DIR || path.join(os.homedir(), '.claude');
+const REPO_DIR = process.env.CLAUDE_SYNC_DIR || path.join(os.homedir(), '.claude-sync-data');
+const MACHINE_ID = process.env.CLAUDE_SYNC_MACHINE_ID || os.hostname();
+const PULL_INTERVAL_MS = Number(process.env.CLAUDE_SYNC_PULL_INTERVAL || 15) * 1000;
+const DEBOUNCE_MS = Number(process.env.CLAUDE_SYNC_DEBOUNCE || 2) * 1000;
+const PROJECT_MAP_FILE = path.join(REPO_DIR, 'project-map.json');
+
+const ITEMS = ['CLAUDE.md', 'settings.json', 'rules', 'agents', 'skills'];
+
+const color = (code, s) => `\x1b[${code}m${s}\x1b[0m`;
+const green = (s) => color(32, s);
+const yellow = (s) => color(33, s);
+const red = (s) => color(31, s);
+const gray = (s) => color(90, s);
+const log = (s) => console.log(`[${new Date().toTimeString().slice(0, 8)}] ${s}`);
+
+// --- git helpers -------------------------------------------------------
+
+function git(args, opts = {}) {
+  return spawnSync('git', args, { cwd: REPO_DIR, encoding: 'utf8', ...opts });
+}
+
+function requireRepo() {
+  if (!fs.existsSync(path.join(REPO_DIR, '.git'))) {
+    console.error(red(`No sync repo found at ${REPO_DIR}. Run 'claude-sync-lite init <remote-url>' first.`));
+    process.exit(1);
+  }
+}
+
+// --- two-way copy sync (files or whole directory trees) ----------------
+// Newest mtime wins; missing side gets the file. This replaces symlinks
+// so the tool works identically on Windows, Linux, and macOS.
+
+function statOrNull(p) {
+  try {
+    return fs.statSync(p);
+  } catch {
+    return null;
+  }
+}
+
+function listFilesRecursive(dir) {
+  const out = [];
+  function walk(d, rel) {
+    let entries;
+    try {
+      entries = fs.readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (e.name === '.git') continue;
+      const relPath = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) walk(path.join(d, e.name), relPath);
+      else out.push(relPath);
+    }
+  }
+  walk(dir, '');
+  return out;
+}
+
+function twoWaySyncFile(localFile, repoFile) {
+  const ls = statOrNull(localFile);
+  const rs = statOrNull(repoFile);
+  if (!ls && !rs) return;
+  if (ls && !rs) {
+    fs.mkdirSync(path.dirname(repoFile), { recursive: true });
+    fs.copyFileSync(localFile, repoFile);
+    return;
+  }
+  if (!ls && rs) {
+    fs.mkdirSync(path.dirname(localFile), { recursive: true });
+    fs.copyFileSync(repoFile, localFile);
+    return;
+  }
+  if (ls.mtimeMs > rs.mtimeMs) fs.copyFileSync(localFile, repoFile);
+  else if (rs.mtimeMs > ls.mtimeMs) fs.copyFileSync(repoFile, localFile);
+}
+
+// Syncs one managed item (a file OR a directory tree) between the local
+// ~/.claude/<item> and the repo's copy of it.
+function twoWaySyncItem(localPath, repoPath) {
+  const ls = statOrNull(localPath);
+  const rs = statOrNull(repoPath);
+  if (!ls && !rs) return;
+  const isDirSomewhere = (ls && ls.isDirectory()) || (rs && rs.isDirectory());
+  if (isDirSomewhere) {
+    fs.mkdirSync(localPath, { recursive: true });
+    fs.mkdirSync(repoPath, { recursive: true });
+    const rels = new Set([...listFilesRecursive(localPath), ...listFilesRecursive(repoPath)]);
+    for (const rel of rels) {
+      twoWaySyncFile(path.join(localPath, rel), path.join(repoPath, rel));
+    }
+  } else {
+    fs.mkdirSync(path.dirname(localPath), { recursive: true });
+    fs.mkdirSync(path.dirname(repoPath), { recursive: true });
+    twoWaySyncFile(localPath, repoPath);
+  }
+}
+
+// --- project path <-> slug ------------------------------------------------
+// Reverse-engineered guess: absolute path with path separators replaced
+// by "-" (and, on Windows, the drive-letter colon stripped since ":" is
+// not valid in directory names there). Verify with `projects list`.
+function pathToSlug(p) {
+  return p.replace(/\\/g, '/').replace(/:/g, '').replace(/\//g, '-');
+}
+
+// --- project mapping ----------------------------------------------------
+
+function ensureProjectMap() {
+  if (!fs.existsSync(PROJECT_MAP_FILE)) fs.writeFileSync(PROJECT_MAP_FILE, '{}\n');
+}
+
+function readProjectMap() {
+  ensureProjectMap();
+  try {
+    return JSON.parse(fs.readFileSync(PROJECT_MAP_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function writeProjectMap(map) {
+  fs.writeFileSync(PROJECT_MAP_FILE, `${JSON.stringify(map, null, 2)}\n`);
+}
+
+function deepMerge(a, b) {
+  const out = { ...a };
+  for (const k of Object.keys(b)) {
+    if (b[k] && typeof b[k] === 'object' && !Array.isArray(b[k]) && out[k] && typeof out[k] === 'object') {
+      out[k] = deepMerge(out[k], b[k]);
+    } else {
+      out[k] = b[k];
+    }
+  }
+  return out;
+}
+
+function resolveProjectMapConflict() {
+  try {
+    const ours = git(['show', ':2:project-map.json']);
+    const theirs = git(['show', ':3:project-map.json']);
+    const oursJson = ours.status === 0 ? JSON.parse(ours.stdout || '{}') : {};
+    const theirsJson = theirs.status === 0 ? JSON.parse(theirs.stdout || '{}') : {};
+    writeProjectMap(deepMerge(oursJson, theirsJson));
+    git(['add', 'project-map.json']);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function syncOneProject(name) {
+  const map = readProjectMap();
+  const localPath = map[name] && map[name][MACHINE_ID];
+  if (!localPath) return; // not mapped on this machine
+  const slug = pathToSlug(localPath);
+  const localDir = path.join(CLAUDE_DIR, 'projects', slug);
+  const canonicalDir = path.join(REPO_DIR, 'projects', name);
+  fs.mkdirSync(canonicalDir, { recursive: true });
+  fs.mkdirSync(localDir, { recursive: true });
+  twoWaySyncItem(localDir, canonicalDir);
+}
+
+function syncAllMappedProjects() {
+  const map = readProjectMap();
+  for (const name of Object.keys(map)) {
+    if (map[name][MACHINE_ID]) syncOneProject(name);
+  }
+}
+
+function mappedLocalProjectDirs() {
+  const map = readProjectMap();
+  const dirs = [];
+  for (const name of Object.keys(map)) {
+    const p = map[name][MACHINE_ID];
+    if (p) dirs.push(path.join(CLAUDE_DIR, 'projects', pathToSlug(p)));
+  }
+  return dirs;
+}
+
+// --- core commands --------------------------------------------------------
+
+function cmdInit(remote) {
+  fs.mkdirSync(CLAUDE_DIR, { recursive: true });
+
+  if (fs.existsSync(path.join(REPO_DIR, '.git'))) {
+    console.log(yellow('Sync repo already exists, re-syncing items instead.'));
+  } else if (remote) {
+    console.log(`Cloning ${remote} into ${REPO_DIR} ...`);
+    const res = spawnSync('git', ['clone', remote, REPO_DIR], { stdio: 'inherit' });
+    if (res.status !== 0) {
+      console.error(red('Clone failed.'));
+      process.exit(1);
+    }
+  } else {
+    console.log(`No remote given — initializing a new local repo at ${REPO_DIR}.`);
+    fs.mkdirSync(REPO_DIR, { recursive: true });
+    spawnSync('git', ['init', '-b', 'main'], { cwd: REPO_DIR, stdio: 'inherit' });
+  }
+
+  ensureProjectMap();
+
+  console.log('Syncing managed items:');
+  for (const item of ITEMS) {
+    twoWaySyncItem(path.join(CLAUDE_DIR, item), path.join(REPO_DIR, item));
+    console.log(`  ${item}: synced`);
+  }
+
+  git(['add', '-A']);
+  if (git(['diff', '--cached', '--quiet']).status !== 0) {
+    git(['commit', '-m', `claude-sync-lite: init on ${MACHINE_ID} ${new Date().toISOString()}`]);
+    console.log(green('Committed initial state.'));
+  }
+
+  if (git(['remote', 'get-url', 'origin']).status === 0) {
+    console.log('Pushing initial state...');
+    const res = spawnSync('git', ['push', '-u', 'origin', 'main'], { cwd: REPO_DIR, stdio: 'inherit' });
+    if (res.status !== 0) console.log(yellow('Push failed — you may need to push manually the first time.'));
+  }
+
+  console.log(green("Done. Run 'claude-sync-lite status' to check."));
+  console.log('To sync a project\'s session history across machines despite different paths, run:');
+  console.log('  claude-sync-lite projects map <name> <local-path>   (on each machine)');
+}
+
+function cmdPush(message) {
+  requireRepo();
+  syncAllMappedProjects();
+  const msg = message || `sync from ${MACHINE_ID}: ${new Date().toISOString()}`;
+  git(['add', '-A']);
+  if (git(['diff', '--cached', '--quiet']).status === 0) {
+    console.log(gray('Nothing to push — no local changes.'));
+    return;
+  }
+  git(['commit', '-m', msg]);
+  if (git(['remote', 'get-url', 'origin']).status !== 0) {
+    console.log(yellow('No remote configured — committed locally only.'));
+    return;
+  }
+  let res = git(['push']);
+  if (res.status === 0) {
+    console.log(green('Pushed.'));
+    return;
+  }
+  if (/rejected|fetch first|non-fast-forward/.test(res.stderr || '')) {
+    console.log(yellow("Remote has changes we don't have yet — pulling first, then retrying push."));
+    cmdPull();
+    res = git(['push']);
+    if (res.status === 0) {
+      console.log(green('Pushed.'));
+    } else {
+      console.error(res.stderr);
+      console.error(red('Still could not push after pulling — check the repo manually.'));
+      process.exitCode = 1;
+    }
+  } else {
+    console.error(res.stderr);
+    console.error(red('Push failed.'));
+    process.exitCode = 1;
+  }
+}
+
+function cmdPull() {
+  requireRepo();
+  if (git(['remote', 'get-url', 'origin']).status === 0) {
+    const res = git(['pull', '--no-rebase', '--no-edit']);
+    if (res.status !== 0) {
+      const conflicts = (git(['diff', '--name-only', '--diff-filter=U']).stdout || '').trim();
+      if (conflicts === 'project-map.json' && resolveProjectMapConflict()) {
+        git(['commit', '--no-edit']);
+        console.log(yellow('Auto-merged conflicting project-map.json entries from another machine.'));
+      } else {
+        console.error(red("Pull failed with conflicts this tool can't resolve automatically:"));
+        console.error(res.stderr);
+        console.error(conflicts);
+        console.error(red(`Resolve manually in ${REPO_DIR}, then push again.`));
+        process.exitCode = 1;
+        return;
+      }
+    }
+  }
+  for (const item of ITEMS) {
+    twoWaySyncItem(path.join(CLAUDE_DIR, item), path.join(REPO_DIR, item));
+  }
+  syncAllMappedProjects();
+  console.log(green('Pulled and synced.'));
+}
+
+function cmdStatus() {
+  requireRepo();
+  console.log(`Repo: ${REPO_DIR}`);
+  const remote = git(['remote', 'get-url', 'origin']);
+  console.log(remote.status === 0 ? `Remote: ${remote.stdout.trim()}` : yellow('Remote: none set'));
+  console.log('\nGit status:');
+  spawnSync('git', ['status', '--short', '--branch'], { cwd: REPO_DIR, stdio: 'inherit' });
+  console.log('\nManaged items:');
+  for (const item of ITEMS) {
+    const local = path.join(CLAUDE_DIR, item);
+    console.log(`  ${item}: ${fs.existsSync(local) ? green('present') : gray('not present')}`);
+  }
+  const map = readProjectMap();
+  const mine = Object.entries(map).filter(([, machines]) => machines[MACHINE_ID]);
+  if (mine.length) {
+    console.log(`\nMapped projects on ${MACHINE_ID}:`);
+    for (const [name, machines] of mine) console.log(`  ${name} -> ${machines[MACHINE_ID]}`);
+  }
+}
+
+function cmdProjectsMap(name, localPathArg) {
+  requireRepo();
+  const resolved = path.resolve(localPathArg || process.cwd());
+  const map = readProjectMap();
+  map[name] = map[name] || {};
+  map[name][MACHINE_ID] = resolved;
+  writeProjectMap(map);
+  fs.mkdirSync(path.join(REPO_DIR, 'projects', name), { recursive: true });
+  console.log(green(`Mapped '${name}' -> ${resolved} on ${MACHINE_ID}`));
+  // Commit+push immediately so this doesn't sit as an uncommitted change
+  // that could collide with a later pull.
+  cmdPush(`claude-sync-lite: map '${name}' on ${MACHINE_ID}`);
+}
+
+function cmdProjectsUnmap(name) {
+  requireRepo();
+  const map = readProjectMap();
+  if (map[name]) delete map[name][MACHINE_ID];
+  writeProjectMap(map);
+  console.log(green(`Unmapped '${name}' on ${MACHINE_ID}`));
+}
+
+function cmdProjectsList() {
+  const projDir = path.join(CLAUDE_DIR, 'projects');
+  console.log(`Local project session dirs under ${projDir}:`);
+  if (fs.existsSync(projDir)) {
+    for (const entry of fs.readdirSync(projDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const guess = entry.name.replace(/^-/, '/').replace(/-/g, '/');
+      console.log(`  ${entry.name}  (guessed path: ${guess})`);
+    }
+  } else {
+    console.log(gray('  none found'));
+  }
+  console.log(`\nMappings in ${PROJECT_MAP_FILE}:`);
+  const map = readProjectMap();
+  if (!Object.keys(map).length) console.log(gray('  (empty)'));
+  for (const [name, machines] of Object.entries(map)) {
+    console.log(`  ${name}:`);
+    for (const [m, p] of Object.entries(machines)) console.log(`    ${m} -> ${p}`);
+  }
+}
+
+function cmdProjectsSync(name) {
+  requireRepo();
+  if (name) {
+    syncOneProject(name);
+    console.log(green(`Synced project '${name}'.`));
+  } else {
+    syncAllMappedProjects();
+    console.log(green(`Synced all mapped projects for ${MACHINE_ID}.`));
+  }
+}
+
+function cmdWatch() {
+  requireRepo();
+  console.log(`claude-sync-lite watch mode on ${MACHINE_ID}`);
+  console.log(`  repo: ${REPO_DIR}`);
+  console.log(`  pulling every ${PULL_INTERVAL_MS / 1000}s in the background`);
+  console.log('  reacting to local changes via chokidar (cross-platform file watching)');
+  console.log('  Ctrl+C to stop.\n');
+
+  const watchDirs = [REPO_DIR, ...mappedLocalProjectDirs()];
+  for (const d of watchDirs) fs.mkdirSync(d, { recursive: true });
+
+  let pushTimer = null;
+  const schedulePush = () => {
+    if (pushTimer) clearTimeout(pushTimer);
+    pushTimer = setTimeout(() => {
+      cmdPush();
+    }, DEBOUNCE_MS);
+  };
+
+  const watcher = chokidar.watch(watchDirs, {
+    ignored: (p) => /(^|[/\\])\.git([/\\]|$)/.test(p),
+    ignoreInitial: true,
+    persistent: true,
+  });
+  watcher.on('all', () => schedulePush());
+  watcher.on('error', (err) => console.error(red(`watcher error: ${err}`)));
+
+  const pullTimer = setInterval(() => cmdPull(), PULL_INTERVAL_MS);
+
+  const shutdown = () => {
+    log('stopping');
+    clearInterval(pullTimer);
+    watcher.close().finally(() => process.exit(0));
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+// --- CLI wiring -------------------------------------------------------------
+
+const program = new Command();
+program.name('claude-sync-lite');
+
+program
+  .command('init')
+  .argument('[remote]', 'git remote URL')
+  .action(cmdInit);
+
+program
+  .command('push')
+  .option('-m, --message <message>', 'commit message')
+  .action((opts) => cmdPush(opts.message));
+
+program.command('pull').action(cmdPull);
+program.command('status').action(cmdStatus);
+program.command('watch').action(cmdWatch);
+
+const projects = program.command('projects');
+projects
+  .command('map')
+  .argument('<name>')
+  .argument('[path]')
+  .action(cmdProjectsMap);
+projects
+  .command('unmap')
+  .argument('<name>')
+  .action(cmdProjectsUnmap);
+projects.command('list').action(cmdProjectsList);
+projects
+  .command('sync')
+  .argument('[name]')
+  .action(cmdProjectsSync);
+
+program.parse();

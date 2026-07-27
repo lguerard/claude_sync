@@ -1,0 +1,16 @@
+{
+  "name": "claude-sync-lite",
+  "version": "0.1.0",
+  "description": "Small, honest, cross-platform sync for Claude Code's global config and per-project session history, via a private git repo.",
+  "license": "MIT",
+  "bin": {
+    "claude-sync-lite": "bin/claude-sync-lite.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "chokidar": "^3.6.0",
+    "commander": "^12.1.0"
+  }
+}
