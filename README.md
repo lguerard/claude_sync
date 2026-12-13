@@ -136,3 +136,7 @@ choice, not an oversight.
   trying to merge. Any local change not yet pushed at that moment isn't
   lost: it's still sitting on disk and gets picked up again by the next
   sync, just under a new commit.
+
+## License
+
+[MIT](LICENSE)
